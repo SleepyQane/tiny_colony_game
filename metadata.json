@@ -1,0 +1,6 @@
+{
+  "name": "Tiny Colony",
+  "description": "3D low-poly ant colony foraging and colony-building game.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

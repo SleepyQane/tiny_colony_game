@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tiny Colony</title>
+<link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <div class="pill"><i class="coin"></i><b id="coins">0</b></div>
+  <div class="pill">Carrying <b id="carry">0/3</b></div>
+  <div class="pill">Ants <b id="ants">0</b></div>
+  <div class="pill wide"><span id="lvl">Colony Lv 1</span><div class="barwrap"><div id="bar"></div></div></div>
+</div>
+<div id="orders" aria-label="Colony orders"></div>
+<div id="frenzy"><span id="frenzylabel">Frenzy</span><div class="barwrap"><div id="frenzybar"></div></div></div>
+<button id="mute" type="button">Sound on</button>
+<div id="arrow" hidden><i></i><span></span></div>
+<div id="modal" hidden><div class="card"><h2 id="mtitle"></h2><p id="msub"></p><div id="mchoices"></div></div></div>
+<div id="banner" role="status"><b></b><span></span></div>
+<div id="toast"></div>
+<div id="hint"><span class="desk">WASD or arrow keys to move.</span><span class="touch">Drag on the left to move.</span> Grab crumbs and bring them to the anthill.</div>
+<div id="shop">
+  <button data-u="cap"><b>Backpack</b><small></small></button>
+  <button data-u="spd"><b>Speed</b><small></small></button>
+  <button data-u="ant"><b>Recruit ant</b><small></small></button>
+  <button data-u="eff"><b>Worker skill</b><small></small></button>
+</div>
+<div id="joy"><div id="joybase"><div id="knob"></div></div></div>
+<div id="pause" hidden><div><h1>Paused</h1><p>Press Esc or tap to continue</p></div></div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
