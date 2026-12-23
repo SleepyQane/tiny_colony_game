@@ -53,6 +53,9 @@ let sdkReady = false;
 let dataReady = false;
 let adblockDetected = false;
 let activeGameplay = false;
+let pendingLoadingStart = false;
+let pendingLoadingStop = false;
+let pendingGameContext: Record<string, string | number | boolean> | null = null;
 let lastMidgameAt = 0;
 
 const muteListeners = new Set<(muted: boolean) => void>();
@@ -125,6 +128,40 @@ export async function initPlatform(): Promise<void> {
         adblockDetected = Boolean(await sdk.ad.hasAdblock());
       } catch {
         adblockDetected = false;
+      }
+    }
+
+    // Flush lifecycle events that fired while SDK.init() was still resolving.
+    if (pendingLoadingStart) {
+      pendingLoadingStart = false;
+      try {
+        sdk.game?.loadingStart?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (pendingLoadingStop) {
+      pendingLoadingStop = false;
+      try {
+        sdk.game?.loadingStop?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (activeGameplay && !adActive) {
+      try {
+        sdk.game?.gameplayStart?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (pendingGameContext) {
+      const ctx = pendingGameContext;
+      pendingGameContext = null;
+      try {
+        sdk.game?.setGameContext?.(ctx);
+      } catch {
+        /* ignore */
       }
     }
   } catch {
@@ -224,6 +261,10 @@ export const platform = {
     };
   },
   loadingStart() {
+    if (!sdkReady) {
+      pendingLoadingStart = true;
+      return;
+    }
     try {
       window.CrazyGames?.SDK?.game?.loadingStart?.();
     } catch {
@@ -231,6 +272,10 @@ export const platform = {
     }
   },
   loadingStop() {
+    if (!sdkReady) {
+      pendingLoadingStop = true;
+      return;
+    }
     try {
       window.CrazyGames?.SDK?.game?.loadingStop?.();
     } catch {
@@ -240,6 +285,7 @@ export const platform = {
   gameplayStart() {
     if (activeGameplay || adActive) return;
     activeGameplay = true;
+    if (!sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.gameplayStart?.();
     } catch {
@@ -249,6 +295,7 @@ export const platform = {
   gameplayStop() {
     if (!activeGameplay) return;
     activeGameplay = false;
+    if (!sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.gameplayStop?.();
     } catch {
@@ -256,6 +303,10 @@ export const platform = {
     }
   },
   setGameContext(context: Record<string, string | number | boolean>) {
+    if (!sdkReady) {
+      pendingGameContext = context;
+      return;
+    }
     try {
       window.CrazyGames?.SDK?.game?.setGameContext?.(context);
     } catch {
@@ -263,6 +314,7 @@ export const platform = {
     }
   },
   happytime() {
+    if (!sdkReady) return;
     try {
       window.CrazyGames?.SDK?.game?.happytime?.();
     } catch {
@@ -274,6 +326,9 @@ export const platform = {
    * Enforces a cooldown and always resolves cleanly on error/adblock/local dev.
    */
   requestMidgameAd(): Promise<AdResult> {
+    if (adblockDetected) {
+      return Promise.resolve({ watched: false, error: 'adblock' });
+    }
     const now = Date.now();
     if (now - lastMidgameAt < 90_000) {
       return Promise.resolve({ watched: false, error: 'cooldown' });
@@ -289,6 +344,9 @@ export const platform = {
    * Request a user-initiated rewarded ad for bonus coins or lures.
    */
   requestRewardedAd(): Promise<AdResult> {
+    if (adblockDetected) {
+      return Promise.resolve({ watched: false, error: 'adblock' });
+    }
     const req = window.CrazyGames?.SDK?.ad?.requestAd;
     if (!sdkReady || !req || adActive) {
       return Promise.resolve({ watched: false, error: 'unavailable' });
@@ -304,38 +362,60 @@ export const platform = {
       }
 
       let settled = false;
+      let started = false;
+      let startTimer = 0;
+      let finishTimer = 0;
       const wasGameplay = activeGameplay;
 
-      const begin = () => {
-        if (adActive) return;
-        adActive = true;
-        adMuted = true;
-        if (activeGameplay) this.gameplayStop();
-        emitMute();
-        emitAdState(true);
+      const clearTimers = () => {
+        if (startTimer) {
+          window.clearTimeout(startTimer);
+          startTimer = 0;
+        }
+        if (finishTimer) {
+          window.clearTimeout(finishTimer);
+          finishTimer = 0;
+        }
       };
 
       const finish = (watched: boolean, error?: string) => {
         if (settled) return;
         settled = true;
-        window.clearTimeout(safetyTimer);
-        if (adActive) {
-          adActive = false;
-          adMuted = false;
-          emitMute();
-          emitAdState(false);
-        }
+        clearTimers();
+        // Always release ad pause and ad mute unconditionally so the game can never stay stuck.
+        adActive = false;
+        adMuted = false;
+        emitMute();
+        emitAdState(false);
         if (wasGameplay) this.gameplayStart();
         resolve({ watched, error });
       };
 
-      // Safety fallback in case a third-party stub never fires callbacks
-      const safetyTimer = window.setTimeout(() => {
-        finish(false, 'timeout');
-      }, 25_000);
+      const begin = () => {
+        if (settled || started) return;
+        started = true;
+        if (startTimer) {
+          window.clearTimeout(startTimer);
+          startTimer = 0;
+        }
+        adActive = true;
+        adMuted = true;
+        if (activeGameplay) this.gameplayStop();
+        emitMute();
+        emitAdState(true);
+        // Safety cap once an ad is actually playing
+        finishTimer = window.setTimeout(() => {
+          finish(false, 'timeout');
+        }, 30_000);
+      };
+
+      // Reserve slot without pausing/muting yet; only pause/mute when adStarted actually fires.
+      adActive = true;
+      startTimer = window.setTimeout(() => {
+        finish(false, 'start_timeout');
+      }, 2_800);
 
       try {
-        begin();
         req(type, {
           adStarted: () => {
             begin();
@@ -344,7 +424,12 @@ export const platform = {
             finish(true);
           },
           adError: (err) => {
-            const msg = typeof err === 'string' ? err : err ? String(err) : 'adError';
+            const msg =
+              typeof err === 'string'
+                ? err
+                : err && typeof err === 'object'
+                  ? JSON.stringify(err)
+                  : 'adError';
             if (/adblock/i.test(msg)) adblockDetected = true;
             finish(false, msg);
           },

@@ -145,6 +145,8 @@ export function mountTinyColony(app: HTMLElement): () => void {
   renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(devicePixelRatio, isCoarsePointer ? 1.5 : 2));
   renderer.shadowMap.enabled = !isSoftwareGl && settings.shadows;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.domElement.tabIndex = 0;
+  renderer.domElement.style.outline = 'none';
   app.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
@@ -560,10 +562,23 @@ export function mountTinyColony(app: HTMLElement): () => void {
     }
   }
 
+  function focusGameCanvas() {
+    try {
+      window.focus();
+      renderer.domElement.focus({ preventScroll: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
   function resumeFromWorldModal() {
+    adPaused = false;
+    hud.setAdLoading(false);
+    input.resetTouch();
     if (mode === 'playing' && !paused) {
       platform.gameplayStart();
       sfx.setMusicDucked(false);
+      focusGameCanvas();
     }
   }
 
@@ -644,7 +659,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
       onAction: () => buyPipItem(item.id),
     }));
 
-    if (platform.hasAdSupport) {
+    if (platform.hasAdSupport && !platform.hasAdblock) {
       items.push({
         id: 'ad_gift',
         name: "Pip's Lucky Video Gift",
@@ -653,10 +668,18 @@ export function mountTinyColony(app: HTMLElement): () => void {
         btnLabel: 'Watch Video',
         onAction: () => {
           void (async () => {
-            hud.setAdLoading(true, 'Playing reward video...');
-            const res = await platform.requestRewardedAd();
-            hud.setAdLoading(false);
-            if (res.watched) {
+            let watched = false;
+            try {
+              hud.setAdLoading(true, 'Playing reward video...');
+              const res = await platform.requestRewardedAd();
+              watched = res.watched;
+            } catch {
+              watched = false;
+            } finally {
+              hud.setAdLoading(false);
+              adPaused = false;
+            }
+            if (watched) {
               S.coins += 20;
               food.spawnGoldNear(npcs.pip.x, npcs.pip.z, 1, 3.8);
               fx.burst(pos.x, pos.y + 1, pos.z, 26);
@@ -670,6 +693,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
               resumeFromWorldModal();
             } else {
               hud.toast('Video unavailable right now.');
+              focusGameCanvas();
             }
           })();
         },
@@ -689,7 +713,10 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
   function showStageIntro(stageId: StageId) {
     const def = getStageDef(stageId);
-    if (S.storySeen >= stageId) return;
+    if (S.storySeen >= stageId) {
+      resumeFromWorldModal();
+      return;
+    }
     S.storySeen = stageId;
     save();
     platform.gameplayStop();
@@ -737,34 +764,48 @@ export function mountTinyColony(app: HTMLElement): () => void {
     sfx.setMusicDucked(true);
     sfx.stageClear();
 
-    let doubled = false;
+    let busy = false;
     const grantAndAdvance = async (bonusMult: number, playMidgame: boolean) => {
-      const reward = Math.round(def.rewardCoins * bonusMult);
-      S.coins += reward;
-      S.stageCleared = Math.max(S.stageCleared, stageId);
-      if (!isFinale) {
-        S.stage = nextId;
-        S.activeStageTheme = nextId;
-        world.setStage(nextId, false);
-        food.shower();
-      }
-      save();
-      hud.refresh();
-      updateStagePill();
+      if (busy) return;
+      busy = true;
       hud.closeStoryModal();
       stagePromptOpen = false;
 
-      if (playMidgame && !doubled && platform.hasAdSupport) {
-        hud.setAdLoading(true, 'Loading next chapter...');
-        await platform.requestMidgameAd();
+      try {
+        if (playMidgame && platform.hasAdSupport && !platform.hasAdblock) {
+          hud.setAdLoading(true, 'Loading next chapter...');
+          await platform.requestMidgameAd();
+        }
+      } catch {
+        /* ignore ad failure so progression always succeeds */
+      } finally {
         hud.setAdLoading(false);
+        adPaused = false;
       }
 
-      fx.burst(pos.x, pos.y + 1.5, pos.z, 36);
-      hud.banner(
-        isFinale ? 'Endless Sanctuary!' : getStageDef(nextId).name,
-        `+${reward} coins earned!`,
-      );
+      try {
+        const reward = Math.round(def.rewardCoins * bonusMult);
+        S.coins += reward;
+        S.stageCleared = Math.max(S.stageCleared, stageId);
+        if (!isFinale) {
+          S.stage = nextId;
+          S.activeStageTheme = nextId;
+          world.setStage(nextId, false);
+          food.shower();
+        }
+        save();
+        syncGameContext();
+        hud.refresh();
+        updateStagePill();
+        fx.burst(pos.x, pos.y + 1.5, pos.z, 36);
+        hud.banner(
+          isFinale ? 'Endless Sanctuary!' : getStageDef(nextId).name,
+          `+${reward} coins earned!`,
+        );
+      } catch (err) {
+        console.warn('Stage transition warning', err);
+      }
+
       if (!isFinale) {
         showStageIntro(nextId);
       } else {
@@ -773,20 +814,32 @@ export function mountTinyColony(app: HTMLElement): () => void {
     };
 
     const actions = [];
-    if (platform.hasAdSupport) {
+    if (platform.hasAdSupport && !platform.hasAdblock) {
       actions.push({
         label: `Watch Video · 2x (${def.rewardCoins * 2}c)`,
         variant: 'reward' as const,
         onClick: () => {
+          if (busy) return;
+          busy = true;
           void (async () => {
-            hud.setAdLoading(true, 'Playing bonus video...');
-            const res = await platform.requestRewardedAd();
-            hud.setAdLoading(false);
-            if (res.watched) {
-              doubled = true;
+            let watched = false;
+            try {
+              hud.setAdLoading(true, 'Playing bonus video...');
+              const res = await platform.requestRewardedAd();
+              watched = res.watched;
+            } catch {
+              watched = false;
+            } finally {
+              hud.setAdLoading(false);
+              adPaused = false;
+            }
+            if (watched) {
+              busy = false;
               await grantAndAdvance(2, false);
             } else {
+              busy = false;
               hud.toast('Video unavailable—claim your reward below!');
+              focusGameCanvas();
             }
           })();
         },
@@ -1050,8 +1103,12 @@ export function mountTinyColony(app: HTMLElement): () => void {
     if (playing) {
       input.resetTouch();
       sfx.setMusicDucked(true);
-    } else if (mode === 'playing' && !paused) {
-      sfx.setMusicDucked(false);
+    } else {
+      syncAudioUi();
+      if (mode === 'playing' && !paused) {
+        sfx.setMusicDucked(false);
+        focusGameCanvas();
+      }
     }
   });
 
@@ -1930,29 +1987,35 @@ export function mountTinyColony(app: HTMLElement): () => void {
     const dt = Math.min((now - lastTime) / 1000, 0.05);
     lastTime = now;
 
-    if (!contextLost) {
-      const modalOpen =
-        (modalEl ? !modalEl.hidden : false) ||
-        (worldModalEl ? !worldModalEl.hidden : false) ||
-        (storyModalEl ? !storyModalEl.hidden : false);
-      if (mode === 'title') {
-        if (!paused && !adPaused) stepTitle(dt);
-      } else if (!paused && !adPaused && !modalOpen) {
-        step(dt);
-        if (S.picks > 0) choosePerk();
-        hud.frenzy(
-          frenzy > 0 ? frenzy / frenzyTime() : S.frenzy / FRENZY_GOAL,
-          frenzy > 0,
-        );
-        hud.arrow(pointer());
+    try {
+      if (!contextLost) {
+        const modalOpen =
+          (modalEl ? !modalEl.hidden : false) ||
+          (worldModalEl ? !worldModalEl.hidden : false) ||
+          (storyModalEl ? !storyModalEl.hidden : false);
+        if (mode === 'title') {
+          if (!paused && !adPaused) stepTitle(dt);
+        } else if (!paused && !adPaused && !modalOpen) {
+          step(dt);
+          if (S.picks > 0) choosePerk();
+          hud.frenzy(
+            frenzy > 0 ? frenzy / frenzyTime() : S.frenzy / FRENZY_GOAL,
+            frenzy > 0,
+          );
+          hud.arrow(pointer());
+        }
+        renderer.render(scene, camera);
       }
-      renderer.render(scene, camera);
-    }
-
-    if (isSoftwareGl) {
-      afterDraw(tick);
-    } else {
-      frameId = requestAnimationFrame(tick);
+    } catch (err) {
+      console.warn('Frame error recovered', err);
+    } finally {
+      if (!disposed) {
+        if (isSoftwareGl) {
+          afterDraw(tick);
+        } else {
+          frameId = requestAnimationFrame(tick);
+        }
+      }
     }
   }
 
