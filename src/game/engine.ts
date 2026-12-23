@@ -659,7 +659,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
       onAction: () => buyPipItem(item.id),
     }));
 
-    if (platform.hasAdSupport && !platform.hasAdblock) {
+    if (platform.hasAdSupport) {
       items.push({
         id: 'ad_gift',
         name: "Pip's Lucky Video Gift",
@@ -814,7 +814,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
     };
 
     const actions = [];
-    if (platform.hasAdSupport && !platform.hasAdblock) {
+    if (platform.hasAdSupport) {
       actions.push({
         label: `Watch Video · 2x (${def.rewardCoins * 2}c)`,
         variant: 'reward' as const,
@@ -1101,6 +1101,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
   const unsubAd = platform.onAdStateChange((playing) => {
     adPaused = playing;
     if (playing) {
+      hud.setAdLoading(false);
       input.resetTouch();
       sfx.setMusicDucked(true);
     } else {
@@ -1114,6 +1115,10 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
   // Sync late-arriving CrazyGames Data Module saves after async SDK.init() completes
   void initPlatform().then(() => {
+    if (!renderer.domElement.parentElement) return;
+    loadSettings();
+    world.setShadows(!isSoftwareGl && settings.shadows);
+    renderer.shadowMap.enabled = !isSoftwareGl && settings.shadows;
     syncAudioUi();
     if (!returning && mode === 'title' && S.coins === 0 && S.level === 1 && S.ordersDone === 0) {
       if (load()) {

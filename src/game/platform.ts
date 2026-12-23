@@ -48,7 +48,7 @@ declare global {
 let sdkMuted = false;
 let adMuted = false;
 let adActive = false;
-let initialized = false;
+let initPromise: Promise<void> | null = null;
 let sdkReady = false;
 let dataReady = false;
 let adblockDetected = false;
@@ -96,78 +96,80 @@ function canUseDataModule(): boolean {
   return Boolean(data && typeof data.getItem === 'function' && typeof data.setItem === 'function');
 }
 
-export async function initPlatform(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
-  const sdk = window.CrazyGames?.SDK;
-  if (!sdk) return;
-  try {
-    if (typeof sdk.init === 'function') {
-      await sdk.init();
-    }
-    sdkReady = true;
+export function initPlatform(): Promise<void> {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const sdk = window.CrazyGames?.SDK;
+    if (!sdk) return;
+    try {
+      if (typeof sdk.init === 'function') {
+        await sdk.init();
+      }
+      sdkReady = true;
 
-    if (typeof sdk.game?.settings?.muteAudio === 'boolean') {
-      sdkMuted = sdk.game.settings.muteAudio;
-      emitMute();
-    }
-    sdk.game?.addSettingsChangeListener?.(onSdkSettings);
+      if (typeof sdk.game?.settings?.muteAudio === 'boolean') {
+        sdkMuted = sdk.game.settings.muteAudio;
+        emitMute();
+      }
+      sdk.game?.addSettingsChangeListener?.(onSdkSettings);
 
-    // Probe Data Module once so we know if portal progress-save toggle is enabled.
-    if (sdk.data && typeof sdk.data.getItem === 'function') {
-      try {
-        sdk.data.getItem('__tc_probe');
-        dataReady = true;
-      } catch {
-        dataReady = false;
+      // Probe Data Module once so we know if portal progress-save toggle is enabled.
+      if (sdk.data && typeof sdk.data.getItem === 'function') {
+        try {
+          sdk.data.getItem('__tc_probe');
+          dataReady = true;
+        } catch {
+          dataReady = false;
+        }
       }
-    }
 
-    if (typeof sdk.ad?.hasAdblock === 'function') {
-      try {
-        adblockDetected = Boolean(await sdk.ad.hasAdblock());
-      } catch {
-        adblockDetected = false;
+      // Flush lifecycle events immediately after init so hasAdblock latency never delays QA signals.
+      if (pendingLoadingStart) {
+        pendingLoadingStart = false;
+        try {
+          sdk.game?.loadingStart?.();
+        } catch {
+          /* ignore */
+        }
       }
-    }
+      if (pendingLoadingStop) {
+        pendingLoadingStop = false;
+        try {
+          sdk.game?.loadingStop?.();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (activeGameplay && !adActive) {
+        try {
+          sdk.game?.gameplayStart?.();
+        } catch {
+          /* ignore */
+        }
+      }
+      if (pendingGameContext) {
+        const ctx = pendingGameContext;
+        pendingGameContext = null;
+        try {
+          sdk.game?.setGameContext?.(ctx);
+        } catch {
+          /* ignore */
+        }
+      }
 
-    // Flush lifecycle events that fired while SDK.init() was still resolving.
-    if (pendingLoadingStart) {
-      pendingLoadingStart = false;
-      try {
-        sdk.game?.loadingStart?.();
-      } catch {
-        /* ignore */
+      if (typeof sdk.ad?.hasAdblock === 'function') {
+        try {
+          adblockDetected = Boolean(await sdk.ad.hasAdblock());
+        } catch {
+          adblockDetected = false;
+        }
       }
+    } catch {
+      sdkReady = false;
+      dataReady = false;
     }
-    if (pendingLoadingStop) {
-      pendingLoadingStop = false;
-      try {
-        sdk.game?.loadingStop?.();
-      } catch {
-        /* ignore */
-      }
-    }
-    if (activeGameplay && !adActive) {
-      try {
-        sdk.game?.gameplayStart?.();
-      } catch {
-        /* ignore */
-      }
-    }
-    if (pendingGameContext) {
-      const ctx = pendingGameContext;
-      pendingGameContext = null;
-      try {
-        sdk.game?.setGameContext?.(ctx);
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch {
-    sdkReady = false;
-    dataReady = false;
-  }
+  })();
+  return initPromise;
 }
 
 export const storage = {
@@ -333,8 +335,8 @@ export const platform = {
     if (now - lastMidgameAt < 90_000) {
       return Promise.resolve({ watched: false, error: 'cooldown' });
     }
-    const req = window.CrazyGames?.SDK?.ad?.requestAd;
-    if (!sdkReady || !req || adActive) {
+    const ad = window.CrazyGames?.SDK?.ad;
+    if (!sdkReady || typeof ad?.requestAd !== 'function' || adActive) {
       return Promise.resolve({ watched: false, error: 'unavailable' });
     }
     lastMidgameAt = now;
@@ -344,19 +346,16 @@ export const platform = {
    * Request a user-initiated rewarded ad for bonus coins or lures.
    */
   requestRewardedAd(): Promise<AdResult> {
-    if (adblockDetected) {
-      return Promise.resolve({ watched: false, error: 'adblock' });
-    }
-    const req = window.CrazyGames?.SDK?.ad?.requestAd;
-    if (!sdkReady || !req || adActive) {
+    const ad = window.CrazyGames?.SDK?.ad;
+    if (!sdkReady || typeof ad?.requestAd !== 'function' || adActive) {
       return Promise.resolve({ watched: false, error: 'unavailable' });
     }
     return this._runAd('rewarded');
   },
   _runAd(type: 'midgame' | 'rewarded'): Promise<AdResult> {
     return new Promise((resolve) => {
-      const req = window.CrazyGames?.SDK?.ad?.requestAd;
-      if (!req) {
+      const ad = window.CrazyGames?.SDK?.ad;
+      if (!ad || typeof ad.requestAd !== 'function') {
         resolve({ watched: false, error: 'unavailable' });
         return;
       }
@@ -403,20 +402,22 @@ export const platform = {
         if (activeGameplay) this.gameplayStop();
         emitMute();
         emitAdState(true);
-        // Safety cap once an ad is actually playing
+        // Safety cap once an ad is actually playing (covers 30s video + endcard)
         finishTimer = window.setTimeout(() => {
           finish(false, 'timeout');
-        }, 30_000);
+        }, 45_000);
       };
 
       // Reserve slot without pausing/muting yet; only pause/mute when adStarted actually fires.
       adActive = true;
       startTimer = window.setTimeout(() => {
+        console.warn(`CrazyGames ${type} ad did not start in time`);
         finish(false, 'start_timeout');
-      }, 2_800);
+      }, 10_000);
 
       try {
-        req(type, {
+        // Call directly on `ad` so `this` stays bound inside CrazyGames SDK v3!
+        ad.requestAd(type, {
           adStarted: () => {
             begin();
           },
@@ -430,12 +431,15 @@ export const platform = {
                 : err && typeof err === 'object'
                   ? JSON.stringify(err)
                   : 'adError';
+            console.warn(`CrazyGames ${type} adError:`, msg);
             if (/adblock/i.test(msg)) adblockDetected = true;
             finish(false, msg);
           },
         });
       } catch (e) {
-        finish(false, e instanceof Error ? e.message : 'exception');
+        const msg = e instanceof Error ? e.message : 'exception';
+        console.warn(`CrazyGames ${type} requestAd exception:`, msg);
+        finish(false, msg);
       }
     });
   },
