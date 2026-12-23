@@ -1,3 +1,5 @@
+import { storage } from './platform';
+
 export interface UserSettings {
   musicVol: number;
   sfxVol: number;
@@ -18,10 +20,10 @@ export const settings: UserSettings = {
 
 export function loadSettings(): UserSettings {
   try {
-    const legacyMute = localStorage.getItem('tinycolony.mute') === '1';
+    const legacyMute = storage.getItem('tinycolony.mute') === '1';
     if (legacyMute) settings.muted = true;
 
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const raw = storage.getItem(SETTINGS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<UserSettings>;
       if (typeof parsed.musicVol === 'number' && Number.isFinite(parsed.musicVol)) {
@@ -44,8 +46,8 @@ export function loadSettings(): UserSettings {
 
 export function saveSettings(): void {
   try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    localStorage.setItem('tinycolony.mute', settings.muted ? '1' : '0');
+    storage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    storage.setItem('tinycolony.mute', settings.muted ? '1' : '0');
   } catch {
     /* ignore */
   }

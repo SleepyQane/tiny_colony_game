@@ -3,6 +3,8 @@ import {
   type AntSkinId,
   type OutpostId,
 } from './catalog';
+import { storage } from './platform';
+import type { StageId } from './stages';
 
 export type UpgradeKey = 'cap' | 'spd' | 'ant' | 'eff';
 
@@ -36,6 +38,10 @@ export interface GameState {
   skins: Record<AntSkinId, boolean>;
   skin: AntSkinId;
   decor: Record<AnthillDecorId, boolean>;
+  stage: StageId;
+  stageCleared: number;
+  activeStageTheme: StageId;
+  storySeen: number;
 }
 
 export const KEY = 'tinycolony.v1';
@@ -61,6 +67,14 @@ const defaultDecor = (): Record<AnthillDecorId, boolean> => ({
   banners: false,
 });
 
+export function countOutposts(): number {
+  let n = 0;
+  for (const k of Object.keys(S.outposts) as OutpostId[]) {
+    if (S.outposts[k]) n++;
+  }
+  return n;
+}
+
 export const S: GameState = {
   coins: 0,
   carried: 0,
@@ -69,7 +83,7 @@ export const S: GameState = {
   wSpeed: 4.5,
   wCap: 1,
   colony: 0,
-  goal: 35,
+  goal: 20,
   level: 1,
   up: { cap: 0, spd: 0, ant: 0, eff: 0 },
   perks: {},
@@ -83,6 +97,10 @@ export const S: GameState = {
   skins: defaultSkins(),
   skin: 'classic',
   decor: defaultDecor(),
+  stage: 1,
+  stageCleared: 0,
+  activeStageTheme: 1,
+  storySeen: 0,
 };
 
 export function resetState(): void {
@@ -93,7 +111,7 @@ export function resetState(): void {
   S.wSpeed = 4.5;
   S.wCap = 1;
   S.colony = 0;
-  S.goal = 35;
+  S.goal = 20;
   S.level = 1;
   S.up = { cap: 0, spd: 0, ant: 0, eff: 0 };
   S.perks = {};
@@ -107,14 +125,18 @@ export function resetState(): void {
   S.skins = defaultSkins();
   S.skin = 'classic';
   S.decor = defaultDecor();
+  S.stage = 1;
+  S.stageCleared = 0;
+  S.activeStageTheme = 1;
+  S.storySeen = 0;
 }
 
-// Rebalanced upgrade curve (~2.5x slower progression for steady, rewarding decisions)
+// Fast first-minute hook + steep mid/late curve for strong 1-min conversion & 10+ min playtime
 export const COST: Record<UpgradeKey, (l: number) => number> = {
-  cap: (l) => Math.round(18 * 1.85 ** l),
-  spd: (l) => Math.round(22 * 1.75 ** l),
-  ant: (l) => Math.round(35 * 1.5 ** l),
-  eff: (l) => Math.round(55 * 1.95 ** l),
+  cap: (l) => Math.round(10 * 1.95 ** l),
+  spd: (l) => Math.round(14 * 1.8 ** l),
+  ant: (l) => Math.round(20 * 1.58 ** l),
+  eff: (l) => Math.round(35 * 2.0 ** l),
 };
 
 export const MAX: Record<UpgradeKey, number> = {
@@ -134,10 +156,10 @@ export function applyUp(): void {
 
 export function save(): boolean {
   try {
-    localStorage.setItem(
+    return storage.setItem(
       KEY,
       JSON.stringify({
-        v: 2,
+        v: 3,
         c: S.coins,
         col: S.colony,
         g: S.goal,
@@ -154,9 +176,12 @@ export function save(): boolean {
         sk: S.skins,
         eq: S.skin,
         dc: S.decor,
+        sg: S.stage,
+        sc: S.stageCleared,
+        at: S.activeStageTheme,
+        ss: S.storySeen,
       }),
     );
-    return true;
   } catch (e) {
     console.warn('Save failed', e);
     return false;
@@ -166,7 +191,7 @@ export function save(): boolean {
 export function load(): boolean {
   let raw: string | null = null;
   try {
-    raw = localStorage.getItem(KEY);
+    raw = storage.getItem(KEY);
   } catch {
     return false;
   }
@@ -179,7 +204,7 @@ export function load(): boolean {
         : def;
 
     S.coins = n(d.c, 0, 1e9, 0);
-    S.goal = n(d.g, 35, 1e9, 35);
+    S.goal = n(d.g, 20, 1e9, 20);
     S.colony = Math.min(n(d.col, 0, 1e9, 0), S.goal - 1);
     S.level = n(d.l, 1, 99, 1);
 
@@ -239,11 +264,16 @@ export function load(): boolean {
       });
     }
 
+    S.stage = n(d.sg, 1, 4, 1) as StageId;
+    S.stageCleared = n(d.sc, 0, 4, 0);
+    S.activeStageTheme = n(d.at, 1, 4, S.stage) as StageId;
+    S.storySeen = n(d.ss, 0, 4, 0);
+
     return true;
   } catch (e) {
     console.warn('Corrupt save, backed up', e);
     try {
-      localStorage.setItem(KEY + '.bad', raw);
+      storage.setItem(KEY + '.bad', raw);
     } catch {
       /* ignore */
     }

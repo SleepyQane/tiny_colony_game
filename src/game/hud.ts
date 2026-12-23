@@ -1,4 +1,5 @@
 import { S, COST, MAX, type UpgradeKey } from './state';
+import type { SpeakerId } from './stages';
 
 export interface HudChoice {
   k: string;
@@ -39,12 +40,31 @@ export interface WorldModalConfig {
   onClose: () => void;
 }
 
+export interface StoryAction {
+  label: string;
+  variant: 'primary' | 'secondary' | 'reward';
+  disabled?: boolean;
+  onClick: () => void;
+}
+
+export interface StoryModalConfig {
+  badge: string;
+  title: string;
+  speaker: SpeakerId;
+  speakerName: string;
+  text: string;
+  metaLines?: string[];
+  actions: StoryAction[];
+}
+
 export interface HudSystem {
   refresh: () => void;
   setHudVisible: (visible: boolean) => void;
   setTutorial: (step: number | null, progressText?: string) => void;
+  setStagePill: (label: string, pct: number, ready: boolean) => void;
   banner: (t: string, s: string) => void;
   toast: (m: string) => void;
+  floatText: (x: number, y: number, text: string, gold?: boolean) => void;
   hideHint: () => void;
   frenzy: (fill: number, active: boolean) => void;
   combo: (n: number) => void;
@@ -58,6 +78,9 @@ export interface HudSystem {
   ) => void;
   worldModal: (cfg: WorldModalConfig) => void;
   closeWorldModal: () => void;
+  storyModal: (cfg: StoryModalConfig) => void;
+  closeStoryModal: () => void;
+  setAdLoading: (loading: boolean, label?: string) => void;
   arrow: (a: ArrowState | null) => void;
   dispose: () => void;
 }
@@ -112,6 +135,25 @@ const WORLD_ICONS: Record<string, string> = {
     '<svg viewBox="0 0 36 36" width="32" height="32"><rect x="10" y="24" width="16" height="7" rx="1.5" fill="#9da5ab"/><circle cx="18" cy="15" r="7" fill="#ffd23e" stroke="#996300" stroke-width="2"/></svg>',
   banners:
     '<svg viewBox="0 0 36 36" width="32" height="32"><path d="M10 6v24" stroke="#6e4626" stroke-width="3" stroke-linecap="round"/><path d="M12 8h15l-4 5 4 5H12z" fill="#e64539"/></svg>',
+  ad_gift:
+    '<svg viewBox="0 0 36 36" width="32" height="32"><rect x="4" y="8" width="28" height="20" rx="5" fill="#ffd23e" stroke="#996300" stroke-width="2"/><path d="M15 13l9 5-9 5z" fill="#3b2a1e"/></svg>',
+  stage1:
+    '<svg viewBox="0 0 36 36" width="32" height="32"><circle cx="18" cy="18" r="10" fill="#ffd23e"/><circle cx="18" cy="18" r="14" fill="none" stroke="#8ccf62" stroke-width="2.5"/></svg>',
+  stage2:
+    '<svg viewBox="0 0 36 36" width="32" height="32"><circle cx="18" cy="19" r="11" fill="#ff9f2e"/><path d="M5 24h26" stroke="#ffd23e" stroke-width="3" stroke-linecap="round"/></svg>',
+  stage3:
+    '<svg viewBox="0 0 36 36" width="32" height="32"><path d="M22 7a11 11 0 1 0 7 19 9 9 0 1 1-7-19z" fill="#ffd86b" stroke="#936fa3" stroke-width="1.5"/></svg>',
+  stage4:
+    '<svg viewBox="0 0 36 36" width="32" height="32"><path d="M18 4l3.6 8.4L30 15l-6.4 5.6L25.4 29 18 24.4 10.6 29l1.8-8.4L6 15l8.4-2.6z" fill="#9cf7ff" stroke="#3b5878" stroke-width="1.5"/></svg>',
+};
+
+const SPEAKER_PORTRAITS: Record<SpeakerId, string> = {
+  queen:
+    '<svg viewBox="0 0 56 56" width="48" height="48"><circle cx="28" cy="28" r="26" fill="#4f2f1e" stroke="#ffd23e" stroke-width="2.5"/><path d="M17 18l4-8 7 6 7-6 4 8z" fill="#ffd23e" stroke="#996300" stroke-width="1.5" stroke-linejoin="round"/><ellipse cx="28" cy="40" rx="10" ry="8" fill="#c9501f"/><circle cx="28" cy="27" r="9" fill="#e06734"/><circle cx="24.5" cy="26" r="2" fill="#141013"/><circle cx="31.5" cy="26" r="2" fill="#141013"/><path d="M25 30c2 1.8 4 1.8 6 0" fill="none" stroke="#fff1cf" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  briar:
+    '<svg viewBox="0 0 56 56" width="48" height="48"><circle cx="28" cy="28" r="26" fill="#2d4f28" stroke="#8ccf62" stroke-width="2.5"/><path d="M17 17l-5-7M39 17l5-7" stroke="#c8f29e" stroke-width="2.5" stroke-linecap="round"/><ellipse cx="28" cy="40" rx="9" ry="7.5" fill="#2d8a4e"/><circle cx="28" cy="27" r="9" fill="#3da65e"/><circle cx="24.5" cy="26" r="2" fill="#141013"/><circle cx="31.5" cy="26" r="2" fill="#141013"/><path d="M25 30c2 1.6 4 1.6 6 0" fill="none" stroke="#fff1cf" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  pip:
+    '<svg viewBox="0 0 56 56" width="48" height="48"><circle cx="28" cy="28" r="26" fill="#541f22" stroke="#ffd23e" stroke-width="2.5"/><ellipse cx="28" cy="34" rx="13" ry="11" fill="#e63946"/><circle cx="22" cy="33" r="2.6" fill="#211d24"/><circle cx="34" cy="33" r="2.6" fill="#211d24"/><circle cx="28" cy="39" r="2.2" fill="#211d24"/><circle cx="28" cy="21" r="7" fill="#211d24"/><circle cx="25.5" cy="20" r="2" fill="#fff"/><circle cx="30.5" cy="20" r="2" fill="#fff"/></svg>',
 };
 
 const TUT_STEPS: Array<{ badge: string; title: string; desc: string }> = [
@@ -220,7 +262,7 @@ export function createHud(buy: (k: UpgradeKey) => void): HudSystem {
       }
     },
     setHudVisible(visible: boolean) {
-      const ids = ['hud', 'orders', 'frenzy', 'skills', 'shop', 'hint', 'btn-pause', 'mute'];
+      const ids = ['hud', 'orders', 'frenzy', 'skills', 'shop', 'hint', 'btn-pause', 'mute', 'stage-btn'];
       for (const id of ids) {
         const el = $(id);
         if (el) el.hidden = !visible;
@@ -233,6 +275,14 @@ export function createHud(buy: (k: UpgradeKey) => void): HudSystem {
         if (combo) combo.hidden = true;
         if (buffsEl) buffsEl.hidden = true;
       }
+    },
+    setStagePill(label: string, pct: number, ready: boolean) {
+      const btn = $('stage-btn');
+      const txt = $('stage-btn-label');
+      const fill = $('stage-btn-fill');
+      if (txt) txt.textContent = label;
+      if (fill) fill.style.width = `${Math.round(Math.min(1, Math.max(0, pct)) * 100)}%`;
+      if (btn) btn.classList.toggle('ready', ready);
     },
     setTutorial(step: number | null, progressText = '') {
       const box = $('tutorial');
@@ -268,6 +318,20 @@ export function createHud(buy: (k: UpgradeKey) => void): HudSystem {
       e.classList.add('on');
       window.clearTimeout(tt);
       tt = window.setTimeout(() => e.classList.remove('on'), 2600);
+    },
+    floatText(x: number, y: number, text: string, gold = false) {
+      const layer = $('float-layer');
+      if (!layer) return;
+      if (layer.children.length > 14) {
+        layer.firstElementChild?.remove();
+      }
+      const el = document.createElement('span');
+      el.className = 'float-pop' + (gold ? ' gold' : '');
+      el.textContent = text;
+      el.style.left = `${Math.round(Math.min(innerWidth - 40, Math.max(40, x)))}px`;
+      el.style.top = `${Math.round(Math.min(innerHeight - 60, Math.max(50, y)))}px`;
+      layer.appendChild(el);
+      window.setTimeout(() => el.remove(), 950);
     },
     hideHint() {
       const e = $('hint');
@@ -435,6 +499,63 @@ export function createHud(buy: (k: UpgradeKey) => void): HudSystem {
     closeWorldModal() {
       const wrap = $('world-modal');
       if (wrap) wrap.hidden = true;
+    },
+    storyModal(cfg: StoryModalConfig) {
+      const wrap = $('story-modal');
+      const badgeEl = $('st-badge');
+      const titleEl = $('st-title');
+      const portraitEl = $('st-portrait');
+      const speakerEl = $('st-speaker');
+      const textEl = $('st-text');
+      const metaEl = $('st-meta');
+      const actionsEl = $('st-actions');
+      if (!wrap || !badgeEl || !titleEl || !portraitEl || !speakerEl || !textEl || !metaEl || !actionsEl) return;
+
+      badgeEl.textContent = cfg.badge;
+      titleEl.textContent = cfg.title;
+      portraitEl.innerHTML = SPEAKER_PORTRAITS[cfg.speaker] || SPEAKER_PORTRAITS.queen;
+      speakerEl.textContent = cfg.speakerName;
+      textEl.textContent = cfg.text;
+
+      metaEl.textContent = '';
+      if (cfg.metaLines && cfg.metaLines.length > 0) {
+        metaEl.hidden = false;
+        for (const line of cfg.metaLines) {
+          const span = document.createElement('span');
+          span.className = 'st-chip';
+          span.textContent = line;
+          metaEl.appendChild(span);
+        }
+      } else {
+        metaEl.hidden = true;
+      }
+
+      actionsEl.textContent = '';
+      for (const act of cfg.actions) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className =
+          act.variant === 'primary'
+            ? 'btn-primary'
+            : act.variant === 'reward'
+              ? 'btn-reward'
+              : 'btn-secondary';
+        b.textContent = act.label;
+        b.disabled = Boolean(act.disabled);
+        b.addEventListener('click', act.onClick);
+        actionsEl.appendChild(b);
+      }
+      wrap.hidden = false;
+    },
+    closeStoryModal() {
+      const wrap = $('story-modal');
+      if (wrap) wrap.hidden = true;
+    },
+    setAdLoading(loading: boolean, label = 'Loading video...') {
+      const el = $('ad-overlay');
+      const txt = $('ad-overlay-text');
+      if (txt) txt.textContent = label;
+      if (el) el.hidden = !loading;
     },
     arrow(a: ArrowState | null) {
       const e = $('arrow');

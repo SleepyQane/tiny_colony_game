@@ -17,7 +17,7 @@ export const PERKS: Record<string, PerkDef> = {
 };
 
 export const perk = (k: string): number => S.perks[k] || 0;
-export const FRENZY_GOAL = 22;
+export const FRENZY_GOAL = 16;
 export const frenzyTime = (): number => 12 + 3 * perk('party');
 export const coinMult = (frenzy: number): number =>
   (1 + 0.12 * perk('sweet')) * (frenzy > 0 ? 1.65 : 1);
@@ -38,9 +38,13 @@ export function makeOrder(taken: string[] = []): OrderItem {
       ? 1 + Math.min(3, Math.floor(tier / 6))
       : t === 'gold'
         ? 1
-        : 8 + Math.min(36, tier * 2);
+        : tier === 0
+          ? 5
+          : tier === 1
+            ? 6
+            : 8 + Math.min(36, tier * 2);
   const reward = Math.round(
-    (t === 'big' ? 18 * need : t === 'gold' ? 26 : need * 1.6) *
+    (t === 'big' ? 20 * need : t === 'gold' ? 28 : Math.max(need * 1.9, 12)) *
       (1 + Math.min(1.6, tier * 0.08)),
   );
   const label =
@@ -80,7 +84,7 @@ export function addColony(n: number): number {
   while (S.colony >= S.goal) {
     S.colony -= S.goal;
     S.level++;
-    S.goal = Math.round(S.goal * 1.4);
+    S.goal = Math.round(S.goal * 1.48);
     S.picks++;
     up++;
   }
@@ -105,10 +109,17 @@ export function takePerk(k: string): void {
 const dayKey = (d: Date) =>
   d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
 
+export const DAILY_REWARDS = [25, 45, 70, 100, 140, 190, 300] as const;
+
+export function nextDailyCoins(streak: number): number {
+  const idx = Math.min(DAILY_REWARDS.length - 1, Math.max(0, streak));
+  return DAILY_REWARDS[idx];
+}
+
 export function claimDaily(
   now = new Date(),
   firstVisit = false,
-): { streak: number; coins: number } | null {
+): { streak: number; coins: number; nextCoins: number; cycleDay: number } | null {
   const today = dayKey(now);
   if (firstVisit) {
     S.day = today;
@@ -120,7 +131,9 @@ export function claimDaily(
   y.setDate(y.getDate() - 1);
   S.streak = S.day === dayKey(y) ? S.streak + 1 : 1;
   S.day = today;
-  const coins = 15 * Math.min(5, S.streak);
+  const cycleDay = ((S.streak - 1) % DAILY_REWARDS.length) + 1;
+  const coins = DAILY_REWARDS[cycleDay - 1];
+  const nextCoins = DAILY_REWARDS[cycleDay % DAILY_REWARDS.length];
   S.coins += coins;
-  return { streak: S.streak, coins };
+  return { streak: S.streak, coins, nextCoins, cycleDay };
 }

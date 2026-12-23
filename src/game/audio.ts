@@ -209,6 +209,8 @@ export const sfx = {
   bonk: () => tune([392, 587, 784], 0.05, 'square'),
   nectar: () => tune([784, 988, 1175, 1568], 0.05, 'sine'),
   event: () => tune([523, 659, 784], 0.08, 'triangle'),
+  story: () => tune([587, 880, 1175], 0.09, 'sine'),
+  stageClear: () => tune([523, 659, 784, 1047, 1319, 1568], 0.075, 'triangle'),
   get muted() {
     return effectiveMuted();
   },

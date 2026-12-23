@@ -134,6 +134,13 @@ export default function App() {
 
       <div id="orders" hidden aria-label="Colony orders" />
 
+      <button id="stage-btn" type="button" hidden aria-label="Story chapters and stage progress">
+        <span id="stage-btn-label">Ch 1 · Sunny Meadow</span>
+        <div className="barwrap">
+          <div id="stage-btn-fill" />
+        </div>
+      </button>
+
       <div id="frenzy" hidden>
         <span id="frenzylabel">Frenzy</span>
         <div className="barwrap">
@@ -217,6 +224,33 @@ export default function App() {
         </div>
       </div>
 
+      {/* Story Chapter & Stage Clear Modal */}
+      <div id="story-modal" hidden role="dialog" aria-modal="true" aria-labelledby="st-title">
+        <div className="card story-card">
+          <div className="st-head">
+            <div id="st-portrait" className="st-portrait" aria-hidden="true" />
+            <div className="st-head-copy">
+              <span id="st-badge" className="st-badge" />
+              <h2 id="st-title" />
+              <small id="st-speaker" />
+            </div>
+          </div>
+          <p id="st-text" className="st-text" />
+          <div id="st-meta" className="st-meta" hidden />
+          <div id="st-actions" className="st-actions" />
+        </div>
+      </div>
+
+      {/* Ad Loading / Playback Blocking Overlay */}
+      <div id="ad-overlay" hidden role="status" aria-live="polite">
+        <div className="card ad-card">
+          <p id="ad-overlay-text">Loading video...</p>
+        </div>
+      </div>
+
+      {/* Floating Coin / Bonus Popups */}
+      <div id="float-layer" aria-hidden="true" />
+
       {/* Pause & Settings Modal */}
       <div id="settings-modal" hidden>
         <div className="card settings-card">
@@ -246,6 +280,9 @@ export default function App() {
             <button id="btn-replay-tut" type="button" className="btn-secondary">
               Replay Tutorial
             </button>
+            <button id="btn-feedback" type="button" className="btn-secondary">
+              Feedback
+            </button>
           </div>
 
           <div className="settings-footer">
@@ -267,6 +304,51 @@ export default function App() {
                 Cancel
               </button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      {/* In-Game Feedback Modal (CrazyGames-compliant: no external links or PII) */}
+      <div id="feedback-modal" hidden role="dialog" aria-modal="true" aria-labelledby="fb-title">
+        <div className="card fb-card">
+          <div className="wm-top">
+            <h2 id="fb-title">Share Feedback</h2>
+            <button id="fb-close" type="button" className="wm-x" aria-label="Close feedback">
+              Close
+            </button>
+          </div>
+          <p className="fb-sub">How is your colony adventure going?</p>
+          <div id="fb-moods" className="fb-moods" role="group" aria-label="Rating">
+            <button type="button" data-mood="Loved it" className="active">Loved it</button>
+            <button type="button" data-mood="Good">Good</button>
+            <button type="button" data-mood="Okay">Okay</button>
+            <button type="button" data-mood="Issue">Issue</button>
+          </div>
+          <div id="fb-cats" className="fb-cats" role="group" aria-label="Category">
+            <button type="button" data-cat="Gameplay" className="active">Gameplay</button>
+            <button type="button" data-cat="Controls">Controls</button>
+            <button type="button" data-cat="Balance">Balance</button>
+            <button type="button" data-cat="Bug">Bug</button>
+            <button type="button" data-cat="Idea">Idea</button>
+          </div>
+          <textarea
+            id="fb-note"
+            className="fb-note"
+            rows={3}
+            maxLength={320}
+            placeholder="Tell us what you liked or what could be better (optional)..."
+          />
+          <p className="fb-tip">
+            Tip: You can also rate Tiny Colony using the thumbs buttons right below the game!
+          </p>
+          <p id="fb-status" className="fb-status" hidden />
+          <div className="fb-actions">
+            <button id="fb-copy" type="button" className="btn-secondary">
+              Copy Report
+            </button>
+            <button id="fb-save" type="button" className="btn-primary">
+              Save Feedback
+            </button>
           </div>
         </div>
       </div>
@@ -431,7 +513,7 @@ export default function App() {
             </svg>
           </span>
           <span className="meta">
-            <b>Recruit ant</b>
+            <b>Workers</b>
             <em className="lv">Lv 0/12</em>
             <small />
           </span>

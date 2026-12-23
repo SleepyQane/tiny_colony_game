@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createWorld, heightAt, resolveColliders, WORLD_RADIUS } from './world';
 import { createAnt } from './ant';
 import { createInput } from './input';
@@ -11,6 +12,7 @@ import {
   save,
   load,
   resetState,
+  countOutposts,
   type UpgradeKey,
 } from './state';
 import { createFood, FOODS, CRUMB_GEOS, CRUMB_MAT } from './food';
@@ -22,7 +24,13 @@ import { createEvents } from './events';
 import { createHud, type ArrowState, type WorldModalItem } from './hud';
 import { sfx } from './audio';
 import { settings, loadSettings, saveSettings } from './settings';
-import { platform, initPlatform } from './platform';
+import { platform, initPlatform, storage } from './platform';
+import {
+  STAGES,
+  getStageDef,
+  evaluateStageGoals,
+  type StageId,
+} from './stages';
 import {
   OUTPOSTS,
   PIP_ITEMS,
@@ -44,6 +52,7 @@ import {
   perkChoices,
   takePerk,
   claimDaily,
+  nextDailyCoins,
 } from './progress';
 
 const PLAYER_R = 0.35;
@@ -85,6 +94,8 @@ export function mountTinyColony(app: HTMLElement): () => void {
   const pauseBtn = document.getElementById('btn-pause') as HTMLButtonElement | null;
   const modalEl = document.getElementById('modal');
   const worldModalEl = document.getElementById('world-modal');
+  const storyModalEl = document.getElementById('story-modal');
+  const stageBtn = document.getElementById('stage-btn') as HTMLButtonElement | null;
   const muteBtn = document.getElementById('mute') as HTMLButtonElement | null;
   const dashBtn = document.getElementById('btn-dash') as HTMLButtonElement | null;
   const rallyBtn = document.getElementById('btn-rally') as HTMLButtonElement | null;
@@ -98,6 +109,15 @@ export function mountTinyColony(app: HTMLElement): () => void {
   const settingsMuteBtn = document.getElementById('btn-settings-mute') as HTMLButtonElement | null;
   const shadowsBtn = document.getElementById('btn-shadows') as HTMLButtonElement | null;
   const replayTutBtn = document.getElementById('btn-replay-tut') as HTMLButtonElement | null;
+  const feedbackBtn = document.getElementById('btn-feedback') as HTMLButtonElement | null;
+  const feedbackModalEl = document.getElementById('feedback-modal');
+  const fbCloseBtn = document.getElementById('fb-close') as HTMLButtonElement | null;
+  const fbMoodsEl = document.getElementById('fb-moods');
+  const fbCatsEl = document.getElementById('fb-cats');
+  const fbNoteEl = document.getElementById('fb-note') as HTMLTextAreaElement | null;
+  const fbStatusEl = document.getElementById('fb-status');
+  const fbCopyBtn = document.getElementById('fb-copy') as HTMLButtonElement | null;
+  const fbSaveBtn = document.getElementById('fb-save') as HTMLButtonElement | null;
   const resetBtn = document.getElementById('btn-reset') as HTMLButtonElement | null;
   const resetConfirmEl = document.getElementById('reset-confirm');
   const resetYesBtn = document.getElementById('btn-reset-yes') as HTMLButtonElement | null;
@@ -118,12 +138,27 @@ export function mountTinyColony(app: HTMLElement): () => void {
   }
 
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(devicePixelRatio, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.06;
+  const isCoarsePointer =
+    typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(devicePixelRatio, isCoarsePointer ? 1.5 : 2));
   renderer.shadowMap.enabled = !isSoftwareGl && settings.shadows;
-  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   app.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
+  let envTex: THREE.Texture | null = null;
+  try {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = envTex;
+    scene.environmentIntensity = 0.35;
+    pmrem.dispose();
+  } catch {
+    envTex = null;
+  }
+
   const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 450);
   const world = createWorld(scene);
   world.setShadows(!isSoftwareGl && settings.shadows);
@@ -203,8 +238,36 @@ export function mountTinyColony(app: HTMLElement): () => void {
   let frenzy = 0;
   let idle = 0;
   let bank = 0;
+  let shake = 0;
+  let stageCheckT = 0;
+  let stagePromptOpen = false;
+  let adPaused = false;
 
+  const popProj = new THREE.Vector3();
   const hud = createHud(buy);
+
+  function spawnFloatAt(x: number, y: number, z: number, text: string, gold = false) {
+    popProj.set(x, y, z).project(camera);
+    if (popProj.z > 1) return;
+    const sx = (popProj.x * 0.5 + 0.5) * innerWidth;
+    const sy = (-popProj.y * 0.5 + 0.5) * innerHeight;
+    hud.floatText(sx, sy, text, gold);
+  }
+
+  function updateStagePill() {
+    if (S.stageCleared >= 4) {
+      const theme = getStageDef(S.activeStageTheme);
+      hud.setStagePill(`Endless · ${theme.name}`, 1, false);
+      return;
+    }
+    const def = getStageDef(S.stage);
+    const ev = evaluateStageGoals(def, S.level, S.ordersDone, countOutposts());
+    hud.setStagePill(
+      ev.complete ? `${def.chapter} Ready!` : `${def.chapter} · ${def.name}`,
+      ev.ratio,
+      ev.complete,
+    );
+  }
 
   function updateTutorialDisplay() {
     if (tutStep === 1) {
@@ -304,6 +367,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
       );
     }
     save();
+    syncGameContext();
   }
 
   function choosePerk() {
@@ -337,9 +401,21 @@ export function mountTinyColony(app: HTMLElement): () => void {
     );
   }
 
+  function syncGameContext() {
+    platform.setGameContext({
+      stage: S.stage,
+      level: S.level,
+      coins: S.coins,
+      ordersDone: S.ordersDone,
+      outposts: countOutposts(),
+      workers: S.up.ant,
+      skin: S.skin,
+    });
+  }
+
   function addCombo() {
     combo = Math.min(8, combo + 1);
-    comboT = 4.0;
+    comboT = 5.0;
     hud.combo(combo);
   }
 
@@ -352,13 +428,17 @@ export function mountTinyColony(app: HTMLElement): () => void {
     mine = false,
   ) {
     const def = name ? FOODS.find((f) => f.n === name) : undefined;
-    const comboMult = mine && combo >= 4 ? 1 + Math.min(0.35, (combo - 3) * 0.07) : 1;
+    const comboMult = mine && combo >= 3 ? 1 + Math.min(0.4, (combo - 2) * 0.08) : 1;
+    const stageMult = getStageDef(S.activeStageTheme).palette.coinMult;
     const baseVal = name ? n * 0.55 : n * 0.65;
-    bank += baseVal * coinMult(frenzy) * comboMult * (def ? 1 + 0.2 * perk('team') : 1);
+    bank += baseVal * coinMult(frenzy) * comboMult * stageMult * (def ? 1 + 0.2 * perk('team') : 1);
     const got = Math.floor(bank);
     bank -= got;
     S.coins += got;
     fx.burst(x, heightAt(x, z) + 0.8, z, Math.min(14, 4 + n));
+    if (got > 0 && (mine || name)) {
+      spawnFloatAt(x, heightAt(x, z) + 1.4, z, `+${got}`, Boolean(name) || got >= 3);
+    }
     if (kinds) for (const k of kinds) finish(advance('k' + k));
     if (name) {
       finish(advance('big'));
@@ -378,6 +458,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
       }
     }
     level(n);
+    updateStagePill();
     hud.hideHint();
     hud.refresh();
   }
@@ -405,6 +486,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
   function onHit(msg: string) {
     stun = 0.7;
+    shake = Math.max(shake, 0.55);
     sfx.warn();
     hud.toast(msg);
     if (S.carried) {
@@ -550,23 +632,256 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
   function openPipShop() {
     platform.gameplayStop();
+    input.resetTouch();
     sfx.setMusicDucked(true);
+    const items: WorldModalItem[] = PIP_ITEMS.map((item) => ({
+      id: item.id,
+      name: item.name,
+      desc: item.desc,
+      btnLabel:
+        S.coins >= item.cost ? `Buy · ${item.cost} coins` : `Need ${item.cost} coins`,
+      disabled: S.coins < item.cost,
+      onAction: () => buyPipItem(item.id),
+    }));
+
+    if (platform.hasAdSupport) {
+      items.push({
+        id: 'ad_gift',
+        name: "Pip's Lucky Video Gift",
+        desc: 'Watch a short video for +20 coins & 1 Golden Seed nearby!',
+        btnClass: 'equip',
+        btnLabel: 'Watch Video',
+        onAction: () => {
+          void (async () => {
+            hud.setAdLoading(true, 'Playing reward video...');
+            const res = await platform.requestRewardedAd();
+            hud.setAdLoading(false);
+            if (res.watched) {
+              S.coins += 20;
+              food.spawnGoldNear(npcs.pip.x, npcs.pip.z, 1, 3.8);
+              fx.burst(pos.x, pos.y + 1, pos.z, 26);
+              sfx.gold();
+              hud.toast('+20 coins & a Golden Seed from Pip!');
+              spawnFloatAt(pos.x, pos.y + 1.5, pos.z, '+20', true);
+              hud.refresh();
+              save();
+              hud.closeWorldModal();
+              npcs.scurryPip(true);
+              resumeFromWorldModal();
+            } else {
+              hud.toast('Video unavailable right now.');
+            }
+          })();
+        },
+      });
+    }
+
     hud.worldModal({
       title: "Pip's Merchant Shop",
       sub: 'Trade coins for meadow boosts and golden lures!',
-      items: PIP_ITEMS.map((item) => ({
-        id: item.id,
-        name: item.name,
-        desc: item.desc,
-        btnLabel:
-          S.coins >= item.cost ? `Buy · ${item.cost} coins` : `Need ${item.cost} coins`,
-        disabled: S.coins < item.cost,
-        onAction: () => buyPipItem(item.id),
-      })),
+      items,
       onClose: () => {
         npcs.scurryPip(false);
         resumeFromWorldModal();
       },
+    });
+  }
+
+  function showStageIntro(stageId: StageId) {
+    const def = getStageDef(stageId);
+    if (S.storySeen >= stageId) return;
+    S.storySeen = stageId;
+    save();
+    platform.gameplayStop();
+    input.resetTouch();
+    sfx.setMusicDucked(true);
+    sfx.story();
+    const lines = [
+      `Colony Lv ${def.goals.level}`,
+      `${def.goals.orders} Orders`,
+    ];
+    if (def.goals.outposts > 0) lines.push(`${def.goals.outposts} Outpost${def.goals.outposts > 1 ? 's' : ''}`);
+    if (def.palette.coinMult > 1) {
+      lines.push(`+${Math.round((def.palette.coinMult - 1) * 100)}% Coin Bonus`);
+    }
+    hud.storyModal({
+      badge: def.chapter,
+      title: def.name,
+      speaker: def.speaker,
+      speakerName: def.speakerName,
+      text: def.introLine,
+      metaLines: lines,
+      actions: [
+        {
+          label: "Let's Forage!",
+          variant: 'primary',
+          onClick: () => {
+            hud.closeStoryModal();
+            resumeFromWorldModal();
+          },
+        },
+      ],
+    });
+  }
+
+  function openStageClearModal(stageId: StageId) {
+    if (stagePromptOpen) return;
+    stagePromptOpen = true;
+    const def = getStageDef(stageId);
+    const nextId = Math.min(4, stageId + 1) as StageId;
+    const isFinale = stageId === 4;
+
+    platform.gameplayStop();
+    platform.happytime();
+    input.resetTouch();
+    sfx.setMusicDucked(true);
+    sfx.stageClear();
+
+    let doubled = false;
+    const grantAndAdvance = async (bonusMult: number, playMidgame: boolean) => {
+      const reward = Math.round(def.rewardCoins * bonusMult);
+      S.coins += reward;
+      S.stageCleared = Math.max(S.stageCleared, stageId);
+      if (!isFinale) {
+        S.stage = nextId;
+        S.activeStageTheme = nextId;
+        world.setStage(nextId, false);
+        food.shower();
+      }
+      save();
+      hud.refresh();
+      updateStagePill();
+      hud.closeStoryModal();
+      stagePromptOpen = false;
+
+      if (playMidgame && !doubled && platform.hasAdSupport) {
+        hud.setAdLoading(true, 'Loading next chapter...');
+        await platform.requestMidgameAd();
+        hud.setAdLoading(false);
+      }
+
+      fx.burst(pos.x, pos.y + 1.5, pos.z, 36);
+      hud.banner(
+        isFinale ? 'Endless Sanctuary!' : getStageDef(nextId).name,
+        `+${reward} coins earned!`,
+      );
+      if (!isFinale) {
+        showStageIntro(nextId);
+      } else {
+        resumeFromWorldModal();
+      }
+    };
+
+    const actions = [];
+    if (platform.hasAdSupport) {
+      actions.push({
+        label: `Watch Video · 2x (${def.rewardCoins * 2}c)`,
+        variant: 'reward' as const,
+        onClick: () => {
+          void (async () => {
+            hud.setAdLoading(true, 'Playing bonus video...');
+            const res = await platform.requestRewardedAd();
+            hud.setAdLoading(false);
+            if (res.watched) {
+              doubled = true;
+              await grantAndAdvance(2, false);
+            } else {
+              hud.toast('Video unavailable—claim your reward below!');
+            }
+          })();
+        },
+      });
+    }
+    actions.push({
+      label: isFinale ? `Claim +${def.rewardCoins}c` : `Next Chapter (+${def.rewardCoins}c)`,
+      variant: 'primary' as const,
+      onClick: () => {
+        void grantAndAdvance(1, true);
+      },
+    });
+
+    hud.storyModal({
+      badge: `${def.chapter} Complete!`,
+      title: def.name,
+      speaker: def.speaker,
+      speakerName: def.speakerName,
+      text: def.clearLine,
+      metaLines: [
+        `Reward: +${def.rewardCoins} coins`,
+        isFinale ? 'Unlocks Endless Mode' : `Unlocks ${getStageDef(nextId).name}`,
+        'Enjoying Tiny Colony? Leave a thumbs up below!',
+      ],
+      actions,
+    });
+  }
+
+  function openChaptersModal() {
+    platform.gameplayStop();
+    input.resetTouch();
+    sfx.setMusicDucked(true);
+    const outpostsCount = countOutposts();
+    const maxUnlocked = Math.min(4, Math.max(S.stage, S.stageCleared + 1));
+
+    hud.worldModal({
+      title: 'Colony Story Chapters',
+      sub: 'Complete goals to unlock new meadows, skies, and coin bonuses.',
+      items: STAGES.map((st) => {
+        const unlocked = st.id <= maxUnlocked;
+        const cleared = S.stageCleared >= st.id;
+        const ev = evaluateStageGoals(st, S.level, S.ordersDone, outpostsCount);
+        const isTheme = S.activeStageTheme === st.id;
+        const parts = [`Lv ${ev.levelHave}/${ev.levelNeed}`, `Orders ${ev.ordersHave}/${ev.ordersNeed}`];
+        if (st.goals.outposts > 0) parts.push(`Outposts ${ev.outpostsHave}/${ev.outpostsNeed}`);
+
+        let btnLabel = 'Locked';
+        let btnClass: 'buy' | 'equip' | 'equipped' = 'buy';
+        let disabled = true;
+
+        if (cleared) {
+          if (isTheme) {
+            btnLabel = 'Active Sky';
+            btnClass = 'equipped';
+          } else {
+            btnLabel = 'Visit Meadow';
+            btnClass = 'equip';
+            disabled = false;
+          }
+        } else if (unlocked && ev.complete && S.stage === st.id) {
+          btnLabel = `Claim +${st.rewardCoins}c`;
+          btnClass = 'buy';
+          disabled = false;
+        } else if (unlocked) {
+          btnLabel = isTheme ? 'In Progress' : 'Active';
+          btnClass = 'equipped';
+        }
+
+        return {
+          id: 'stage' + st.id,
+          name: `${st.chapter}: ${st.name}`,
+          desc: unlocked ? `${parts.join(' · ')} (${st.rewardCoins}c reward)` : 'Clear the previous chapter to unlock.',
+          btnClass,
+          btnLabel,
+          disabled,
+          onAction: () => {
+            if (unlocked && !cleared && ev.complete && S.stage === st.id) {
+              hud.closeWorldModal();
+              openStageClearModal(st.id);
+              return;
+            }
+            if (cleared && !isTheme) {
+              S.activeStageTheme = st.id;
+              world.setStage(st.id, false);
+              save();
+              updateStagePill();
+              sfx.story();
+              hud.toast(`Switched atmosphere to ${st.name}!`);
+              hud.closeWorldModal();
+              resumeFromWorldModal();
+            }
+          },
+        };
+      }),
+      onClose: resumeFromWorldModal,
     });
   }
 
@@ -673,12 +988,14 @@ export function mountTinyColony(app: HTMLElement): () => void {
   setHill();
   world.setOutposts(S.outposts);
   world.setDecor(S.decor);
+  world.setStage(S.activeStageTheme, true);
   ant.setGear(S.up.cap, S.up.spd);
   ant.setSkin(S.skin);
   food.setLevel(S.level);
   for (let i = 0; i < S.up.ant; i++) colony.add();
   fillOrders();
   const pendingDaily = claimDaily(new Date(), !returning);
+  updateStagePill();
 
   // Sync title UI for new vs returning players
   function refreshTitleCard() {
@@ -692,9 +1009,10 @@ export function mountTinyColony(app: HTMLElement): () => void {
       }
     }
     if (titleSubEl) {
+      const nextGift = nextDailyCoins(S.streak);
       titleSubEl.textContent =
         S.level > 1 || S.coins > 0
-          ? `Colony Lv ${S.level} · ${S.coins} coins saved`
+          ? `Lv ${S.level} · ${S.coins} coins · Day ${Math.max(1, S.streak)} streak (next gift: +${nextGift}c)`
           : 'Forage snacks, rally worker ants, and grow your 3D anthill.';
     }
   }
@@ -727,6 +1045,37 @@ export function mountTinyColony(app: HTMLElement): () => void {
   const unsubMute = platform.onMuteChange(() => {
     syncAudioUi();
   });
+  const unsubAd = platform.onAdStateChange((playing) => {
+    adPaused = playing;
+    if (playing) {
+      input.resetTouch();
+      sfx.setMusicDucked(true);
+    } else if (mode === 'playing' && !paused) {
+      sfx.setMusicDucked(false);
+    }
+  });
+
+  // Sync late-arriving CrazyGames Data Module saves after async SDK.init() completes
+  void initPlatform().then(() => {
+    syncAudioUi();
+    if (!returning && mode === 'title' && S.coins === 0 && S.level === 1 && S.ordersDone === 0) {
+      if (load()) {
+        applyUp();
+        setHill();
+        world.setOutposts(S.outposts);
+        world.setDecor(S.decor);
+        world.setStage(S.activeStageTheme, true);
+        ant.setGear(S.up.cap, S.up.spd);
+        ant.setSkin(S.skin);
+        food.setLevel(S.level);
+        while (colony.workers.length < S.up.ant) colony.add();
+        fillOrders();
+        updateStagePill();
+        refreshTitleCard();
+        hud.refresh();
+      }
+    }
+  });
 
   hud.setHudVisible(false);
   hud.setTutorial(null);
@@ -747,6 +1096,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
     sfx.startMusic();
     sfx.setMusicDucked(false);
     platform.gameplayStart();
+    syncGameContext();
 
     if (forceTutorial || !settings.tutorialDone) {
       tutStep = 1;
@@ -761,13 +1111,18 @@ export function mountTinyColony(app: HTMLElement): () => void {
       dailyShown = true;
       platform.gameplayStop();
       sfx.setMusicDucked(true);
+      const dayTitle =
+        pendingDaily.cycleDay === 7
+          ? 'Day 7 Champion Gift!'
+          : `Daily Gift · Day ${pendingDaily.streak}`;
       hud.modal(
-        'Daily gift',
-        'Day ' + pendingDaily.streak + ' in a row. Come back tomorrow for more.',
+        dayTitle,
+        `Streak bonus collected! Return tomorrow for +${pendingDaily.nextCoins} coins.`,
         [{ k: 'ok', n: '+' + pendingDaily.coins + ' coins', d: 'Collect' }],
         () => {
           sfx.order();
           save();
+          syncGameContext();
           if (mode === 'playing' && !paused) {
             platform.gameplayStart();
             sfx.setMusicDucked(false);
@@ -880,11 +1235,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
   };
 
   const onResetYes = () => {
-    try {
-      localStorage.removeItem(KEY);
-    } catch {
-      /* ignore */
-    }
+    storage.removeItem(KEY);
     resetState();
     applyUp();
     while (colony.workers.length > 0) {
@@ -907,13 +1258,17 @@ export function mountTinyColony(app: HTMLElement): () => void {
     hud.combo(0);
     hud.buffs([]);
     hud.closeWorldModal();
+    hud.closeStoryModal();
+    stagePromptOpen = false;
     setHill();
     world.setOutposts(S.outposts);
     world.setDecor(S.decor);
+    world.setStage(1, true);
     ant.setGear(0, 0);
     ant.setSkin(S.skin);
     food.setLevel(1);
     fillOrders();
+    updateStagePill();
     settings.tutorialDone = false;
     saveSettings();
     save();
@@ -930,9 +1285,112 @@ export function mountTinyColony(app: HTMLElement): () => void {
     }
   };
 
+  const onStageBtnClick = () => {
+    if (mode !== 'playing' || paused || adPaused) return;
+    openChaptersModal();
+    stageBtn?.blur();
+  };
+
+  let fbMood = 'Loved it';
+  let fbCat = 'Gameplay';
+  const FB_KEY = 'tinycolony.feedback';
+
+  const setActiveChip = (container: HTMLElement | null, attr: string, value: string) => {
+    if (!container) return;
+    container.querySelectorAll('button').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute(attr) === value);
+    });
+  };
+
+  const buildFeedbackReport = () => {
+    const note = (fbNoteEl?.value || '').trim();
+    return [
+      'Tiny Colony Feedback',
+      `Mood: ${fbMood}`,
+      `Category: ${fbCat}`,
+      `Progress: Stage ${S.stage} | Lv ${S.level} | Coins ${S.coins} | Orders ${S.ordersDone} | Outposts ${countOutposts()}`,
+      `Device: ${innerWidth}x${innerHeight} | Touch: ${isCoarsePointer ? 'yes' : 'no'}`,
+      note ? `Note: ${note}` : 'Note: (none)',
+    ].join('\n');
+  };
+
+  const showFbStatus = (msg: string) => {
+    if (!fbStatusEl) return;
+    fbStatusEl.textContent = msg;
+    fbStatusEl.hidden = false;
+  };
+
+  const onFeedbackOpen = () => {
+    if (settingsModalEl) settingsModalEl.hidden = true;
+    if (fbStatusEl) fbStatusEl.hidden = true;
+    try {
+      const savedRaw = storage.getItem(FB_KEY);
+      if (savedRaw) {
+        const parsed = JSON.parse(savedRaw) as { mood?: string; cat?: string; note?: string };
+        if (parsed.mood) fbMood = parsed.mood;
+        if (parsed.cat) fbCat = parsed.cat;
+        if (fbNoteEl && typeof parsed.note === 'string') fbNoteEl.value = parsed.note;
+      }
+    } catch {
+      /* ignore */
+    }
+    setActiveChip(fbMoodsEl, 'data-mood', fbMood);
+    setActiveChip(fbCatsEl, 'data-cat', fbCat);
+    if (feedbackModalEl) feedbackModalEl.hidden = false;
+  };
+
+  const onFeedbackClose = () => {
+    if (feedbackModalEl) feedbackModalEl.hidden = true;
+    if (settingsModalEl) settingsModalEl.hidden = false;
+  };
+
+  const onFbMoodClick = (e: Event) => {
+    const btn = (e.target as HTMLElement | null)?.closest('button[data-mood]');
+    const val = btn?.getAttribute('data-mood');
+    if (!val) return;
+    fbMood = val;
+    setActiveChip(fbMoodsEl, 'data-mood', fbMood);
+  };
+
+  const onFbCatClick = (e: Event) => {
+    const btn = (e.target as HTMLElement | null)?.closest('button[data-cat]');
+    const val = btn?.getAttribute('data-cat');
+    if (!val) return;
+    fbCat = val;
+    setActiveChip(fbCatsEl, 'data-cat', fbCat);
+  };
+
+  const onFbSave = () => {
+    const note = (fbNoteEl?.value || '').trim();
+    try {
+      storage.setItem(
+        FB_KEY,
+        JSON.stringify({ mood: fbMood, cat: fbCat, note, at: new Date().toISOString() }),
+      );
+    } catch {
+      /* ignore */
+    }
+    syncGameContext();
+    sfx.order();
+    showFbStatus('Thanks! Feedback saved — rate us below too!');
+  };
+
+  const onFbCopy = () => {
+    const report = buildFeedbackReport();
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard
+        .writeText(report)
+        .then(() => showFbStatus('Report copied to clipboard!'))
+        .catch(() => showFbStatus('Could not copy automatically — please save instead.'));
+    } else {
+      showFbStatus('Clipboard unavailable on this browser.');
+    }
+  };
+
   playBtn?.addEventListener('click', onPlayClick);
   titleSettingsBtn?.addEventListener('click', onTitleSettingsClick);
   pauseBtn?.addEventListener('click', onPauseClick);
+  stageBtn?.addEventListener('click', onStageBtnClick);
   resumeBtn?.addEventListener('click', onResumeClick);
   muteBtn?.addEventListener('click', onMuteClick);
   settingsMuteBtn?.addEventListener('click', onMuteClick);
@@ -940,6 +1398,12 @@ export function mountTinyColony(app: HTMLElement): () => void {
   volSfxEl?.addEventListener('input', onVolSfx);
   shadowsBtn?.addEventListener('click', onShadowsClick);
   replayTutBtn?.addEventListener('click', onReplayTut);
+  feedbackBtn?.addEventListener('click', onFeedbackOpen);
+  fbCloseBtn?.addEventListener('click', onFeedbackClose);
+  fbMoodsEl?.addEventListener('click', onFbMoodClick);
+  fbCatsEl?.addEventListener('click', onFbCatClick);
+  fbSaveBtn?.addEventListener('click', onFbSave);
+  fbCopyBtn?.addEventListener('click', onFbCopy);
   tutSkipBtn?.addEventListener('click', onTutSkip);
   resetBtn?.addEventListener('click', onResetClick);
   resetYesBtn?.addEventListener('click', onResetYes);
@@ -972,7 +1436,15 @@ export function mountTinyColony(app: HTMLElement): () => void {
   addEventListener('wheel', onWheel, { passive: true });
 
   const onKeyDown = (e: KeyboardEvent) => {
+    if (adPaused) return;
+    const fbOpen = feedbackModalEl ? !feedbackModalEl.hidden : false;
+    if (fbOpen) {
+      if (e.code === 'Escape') onFeedbackClose();
+      return;
+    }
+    const storyOpen = storyModalEl ? !storyModalEl.hidden : false;
     if (e.code === 'KeyP' || e.code === 'Escape') {
+      if (storyOpen) return;
       if (worldModalEl && !worldModalEl.hidden) {
         hud.closeWorldModal();
         if (worldModalEl.dataset.pip === '1') npcs.scurryPip(false);
@@ -986,9 +1458,9 @@ export function mountTinyColony(app: HTMLElement): () => void {
         closeSettings();
       }
     } else if (e.code === 'Space') {
-      if (mode === 'playing' && (!worldModalEl || worldModalEl.hidden)) triggerDash();
+      if (mode === 'playing' && !storyOpen && (!worldModalEl || worldModalEl.hidden)) triggerDash();
     } else if (e.code === 'KeyE' || e.code === 'KeyR') {
-      if (mode === 'playing' && (!worldModalEl || worldModalEl.hidden)) triggerRally();
+      if (mode === 'playing' && !storyOpen && (!worldModalEl || worldModalEl.hidden)) triggerRally();
     }
   };
 
@@ -1036,6 +1508,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
   function step(dt: number) {
     time += dt;
     stun -= dt;
+    if (shake > 0) shake = Math.max(0, shake - dt * 2.2);
     if (dashT > 0) dashT -= dt;
     if (dashCd > 0) dashCd = Math.max(0, dashCd - dt * (turboT > 0 ? 2 : 1));
     if (rallyCd > 0) rallyCd = Math.max(0, rallyCd - dt);
@@ -1226,7 +1699,9 @@ export function mountTinyColony(app: HTMLElement): () => void {
       (reward) => {
         S.coins += reward;
         addCombo();
+        shake = Math.max(shake, 0.2);
         sfx.bonk();
+        spawnFloatAt(pos.x, pos.y + 1.3, pos.z, `+${reward}`, true);
         hud.toast('Bonked Loot Beetle! +' + reward + ' coins');
         hud.refresh();
       },
@@ -1234,7 +1709,9 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
     // 3D World Pad Proximity Checks (Quartermaster Tailor Pad + 4 Outpost Build Pads)
     const modalOpenNow =
-      (modalEl ? !modalEl.hidden : false) || (worldModalEl ? !worldModalEl.hidden : false);
+      (modalEl ? !modalEl.hidden : false) ||
+      (worldModalEl ? !worldModalEl.hidden : false) ||
+      (storyModalEl ? !storyModalEl.hidden : false);
     if (!modalOpenNow && tutStep === null) {
       const distTailor = Math.hypot(
         pos.x - TAILOR_PAD_POS.x,
@@ -1267,6 +1744,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
         airY = 0.2;
         vel.x = vx;
         vel.z = vz;
+        shake = Math.max(shake, 0.28);
         sfx.bounce();
         hud.toast('Boing! Mushroom launch!');
       },
@@ -1274,13 +1752,16 @@ export function mountTinyColony(app: HTMLElement): () => void {
         S.coins += coins;
         addCombo();
         sfx.nectar();
+        spawnFloatAt(pos.x, pos.y + 1.3, pos.z, `+${coins}`, true);
         hud.toast('Honeydew Burst! +' + coins + ' coins & nectar drops');
         hud.refresh();
       },
       onPicnic: (coins) => {
         S.coins += coins;
         addCombo();
+        shake = Math.max(shake, 0.35);
         sfx.frenzy();
+        spawnFloatAt(pos.x, pos.y + 1.5, pos.z, `+${coins}`, true);
         hud.banner('Picnic Feast!', '+' + coins + ' coins & giant treats dropped!');
         hud.refresh();
       },
@@ -1301,9 +1782,18 @@ export function mountTinyColony(app: HTMLElement): () => void {
     hazards.update(dt, S.level > 2, () => food.shower(), S.outposts.gazebo);
     world.weather(hazards.raining, dt);
 
+    const pinch = input.consumePinchDelta();
+    if (pinch !== 0) {
+      zoomTarget = THREE.MathUtils.clamp(zoomTarget + pinch, 0.65, 1.9);
+    }
+
     zoom += (zoomTarget * baseZoom - zoom) * Math.min(1, dt * 6);
     focus.set(pos.x, pos.y + 0.5 + airY * 0.35, pos.z);
     desired.copy(OFFSET).multiplyScalar(zoom).add(focus);
+    if (shake > 0.01) {
+      desired.x += (Math.random() - 0.5) * shake * 0.9;
+      desired.y += (Math.random() - 0.5) * shake * 0.6;
+    }
     const ck = 1 - Math.exp(-6 * dt);
     camera.position.lerp(desired, ck);
     look.lerp(focus, ck);
@@ -1317,10 +1807,24 @@ export function mountTinyColony(app: HTMLElement): () => void {
     if (lureT > 0) buffLines.push(`Gold Lure ${Math.ceil(lureT)}s`);
     hud.buffs(buffLines);
 
+    stageCheckT += dt;
+    if (stageCheckT >= 0.8) {
+      stageCheckT = 0;
+      updateStagePill();
+      if (S.stageCleared < S.stage && !stagePromptOpen && tutStep === null && !modalOpenNow) {
+        const curDef = getStageDef(S.stage);
+        const ev = evaluateStageGoals(curDef, S.level, S.ordersDone, countOutposts());
+        if (ev.complete) {
+          openStageClearModal(S.stage);
+        }
+      }
+    }
+
     saveT += dt;
     if (saveT > 5) {
       saveT = 0;
       save();
+      syncGameContext();
     }
   }
 
@@ -1329,7 +1833,11 @@ export function mountTinyColony(app: HTMLElement): () => void {
   camera.lookAt(look);
 
   if (!isSoftwareGl) {
-    renderer.compile(scene, camera);
+    try {
+      renderer.compile(scene, camera);
+    } catch {
+      /* ignore shader precompile warning on restricted WebGL drivers */
+    }
   }
   platform.loadingStop();
 
@@ -1424,10 +1932,12 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
     if (!contextLost) {
       const modalOpen =
-        (modalEl ? !modalEl.hidden : false) || (worldModalEl ? !worldModalEl.hidden : false);
+        (modalEl ? !modalEl.hidden : false) ||
+        (worldModalEl ? !worldModalEl.hidden : false) ||
+        (storyModalEl ? !storyModalEl.hidden : false);
       if (mode === 'title') {
-        if (!paused) stepTitle(dt);
-      } else if (!paused && !modalOpen) {
+        if (!paused && !adPaused) stepTitle(dt);
+      } else if (!paused && !adPaused && !modalOpen) {
         step(dt);
         if (S.picks > 0) choosePerk();
         hud.frenzy(
@@ -1459,6 +1969,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
     sfx.stopMusic();
     platform.dispose();
     unsubMute();
+    unsubAd();
     save();
     removeEventListener('resize', resize);
     removeEventListener('wheel', onWheel);
@@ -1471,6 +1982,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
     playBtn?.removeEventListener('click', onPlayClick);
     titleSettingsBtn?.removeEventListener('click', onTitleSettingsClick);
     pauseBtn?.removeEventListener('click', onPauseClick);
+    stageBtn?.removeEventListener('click', onStageBtnClick);
     resumeBtn?.removeEventListener('click', onResumeClick);
     muteBtn?.removeEventListener('click', onMuteClick);
     settingsMuteBtn?.removeEventListener('click', onMuteClick);
@@ -1478,6 +1990,12 @@ export function mountTinyColony(app: HTMLElement): () => void {
     volSfxEl?.removeEventListener('input', onVolSfx);
     shadowsBtn?.removeEventListener('click', onShadowsClick);
     replayTutBtn?.removeEventListener('click', onReplayTut);
+    feedbackBtn?.removeEventListener('click', onFeedbackOpen);
+    fbCloseBtn?.removeEventListener('click', onFeedbackClose);
+    fbMoodsEl?.removeEventListener('click', onFbMoodClick);
+    fbCatsEl?.removeEventListener('click', onFbCatClick);
+    fbSaveBtn?.removeEventListener('click', onFbSave);
+    fbCopyBtn?.removeEventListener('click', onFbCopy);
     tutSkipBtn?.removeEventListener('click', onTutSkip);
     resetBtn?.removeEventListener('click', onResetClick);
     resetYesBtn?.removeEventListener('click', onResetYes);
@@ -1487,6 +2005,7 @@ export function mountTinyColony(app: HTMLElement): () => void {
 
     input.dispose();
     hud.dispose();
+    envTex?.dispose();
     renderer.dispose();
     if (renderer.domElement.parentElement === app) {
       app.removeChild(renderer.domElement);

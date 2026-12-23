@@ -6,6 +6,7 @@ import {
   type AnthillDecorId,
   type OutpostId,
 } from './catalog';
+import { getStageDef, type StageDef } from './stages';
 
 export const WORLD_RADIUS = 58;
 
@@ -707,21 +708,36 @@ function buildBushes(): HoneydewBush[] {
   return list;
 }
 
-function buildSky(): THREE.Mesh {
+function buildSky(): {
+  mesh: THREE.Mesh;
+  applyColors: (topC: THREE.Color, midC: THREE.Color, lowC: THREE.Color) => void;
+} {
   const g = new THREE.SphereGeometry(340, 16, 12);
-  const top = new THREE.Color(0x5aa9f0);
-  const hor = new THREE.Color(0xcfeeff);
+  const pos = g.attributes.position;
+  const cols = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
-  const cols: number[] = [];
-  for (let i = 0; i < g.attributes.position.count; i++) {
-    c.copy(hor).lerp(
-      top,
-      THREE.MathUtils.clamp((g.attributes.position.getY(i) / 340) * 1.6, 0, 1),
-    );
-    cols.push(c.r, c.g, c.b);
+  const attr = new THREE.BufferAttribute(cols, 3);
+  g.setAttribute('color', attr);
+
+  function applyColors(topC: THREE.Color, midC: THREE.Color, lowC: THREE.Color) {
+    for (let i = 0; i < pos.count; i++) {
+      const h = THREE.MathUtils.clamp((pos.getY(i) / 340) * 1.65, 0, 1);
+      if (h < 0.4) c.copy(lowC).lerp(midC, h / 0.4);
+      else c.copy(midC).lerp(topC, (h - 0.4) / 0.6);
+      cols[i * 3] = c.r;
+      cols[i * 3 + 1] = c.g;
+      cols[i * 3 + 2] = c.b;
+    }
+    attr.needsUpdate = true;
   }
-  g.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
-  return new THREE.Mesh(
+
+  applyColors(
+    new THREE.Color(0x62b4f2),
+    new THREE.Color(0xb7e4ff),
+    new THREE.Color(0xecf8ff),
+  );
+
+  const mesh = new THREE.Mesh(
     g,
     new THREE.MeshBasicMaterial({
       vertexColors: true,
@@ -730,6 +746,50 @@ function buildSky(): THREE.Mesh {
       depthWrite: false,
     }),
   );
+  return { mesh, applyColors };
+}
+
+function buildAmbientMotes() {
+  const N = 120;
+  const pos = new Float32Array(N * 3);
+  const seed = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    const a = rr(0, Math.PI * 2);
+    const r = 4 + Math.sqrt(rand()) * 42;
+    pos[i * 3] = Math.cos(a) * r;
+    pos[i * 3 + 1] = rr(0.9, 6.2);
+    pos[i * 3 + 2] = Math.sin(a) * r;
+    seed[i * 3] = rr(0, Math.PI * 2);
+    seed[i * 3 + 1] = rr(0.5, 1.4);
+    seed[i * 3 + 2] = pos[i * 3 + 1];
+  }
+  const g = new THREE.BufferGeometry();
+  const attr = new THREE.BufferAttribute(pos, 3);
+  g.setAttribute('position', attr);
+  const mat = new THREE.PointsMaterial({
+    size: 0.42,
+    color: 0xfff5b8,
+    transparent: true,
+    opacity: 0.45,
+    depthWrite: false,
+  });
+  const pts = new THREE.Points(g, mat);
+  pts.frustumCulled = false;
+
+  return {
+    pts,
+    mat,
+    update(t: number, focus: THREE.Vector3) {
+      pts.position.set(focus.x * 0.25, 0, focus.z * 0.25);
+      for (let i = 0; i < N; i++) {
+        const ph = seed[i * 3];
+        const sp = seed[i * 3 + 1];
+        const baseY = seed[i * 3 + 2];
+        pos[i * 3 + 1] = baseY + Math.sin(t * sp + ph) * 0.65;
+      }
+      attr.needsUpdate = true;
+    },
+  };
 }
 
 interface OutpostVisual {
@@ -987,6 +1047,7 @@ export interface WorldSystem {
   setColonyVisual: (lv: number) => void;
   setDecor: (decor: Record<AnthillDecorId, boolean>) => void;
   setOutposts: (state: Record<OutpostId, boolean>) => void;
+  setStage: (stageId: number, instant?: boolean) => void;
   setShadows: (enabled: boolean) => void;
   weather: (raining: boolean, dt: number) => void;
   update: (t: number, focus: THREE.Vector3, camPos: THREE.Vector3, dt: number) => void;
@@ -996,11 +1057,31 @@ export function createWorld(scene: THREE.Scene): WorldSystem {
   colliders.length = 0;
   rand = mulberry32(1337);
 
-  scene.background = new THREE.Color(0xcfeeff);
-  scene.fog = new THREE.Fog(0xcfeeff, 58, 175);
+  let targetStage: StageDef = getStageDef(1);
+  const curBg = new THREE.Color(targetStage.palette.bg);
+  const curSkyTop = new THREE.Color(targetStage.palette.skyTop);
+  const curSkyMid = new THREE.Color(targetStage.palette.skyMid);
+  const curSkyLow = new THREE.Color(targetStage.palette.skyLow);
+  const curSun = new THREE.Color(targetStage.palette.sunColor);
+  const curHemiSky = new THREE.Color(targetStage.palette.hemiSky);
+  const curHemiGround = new THREE.Color(targetStage.palette.hemiGround);
+  const curMote = new THREE.Color(targetStage.palette.moteColor);
+
+  const tgtBg = curBg.clone();
+  const tgtSkyTop = curSkyTop.clone();
+  const tgtSkyMid = curSkyMid.clone();
+  const tgtSkyLow = curSkyLow.clone();
+  const tgtSun = curSun.clone();
+  const tgtHemiSky = curHemiSky.clone();
+  const tgtHemiGround = curHemiGround.clone();
+  const tgtMote = curMote.clone();
+
+  scene.background = curBg.clone();
+  scene.fog = new THREE.Fog(curBg.getHex(), 58, 175);
 
   const uTime = { value: 0 };
   const sky = buildSky();
+  const motes = buildAmbientMotes();
   const trees = buildTrees();
   const anthill = buildAnthill();
   const mushrooms = buildMushrooms();
@@ -1021,7 +1102,8 @@ export function createWorld(scene: THREE.Scene): WorldSystem {
   }
 
   scene.add(
-    sky,
+    sky.mesh,
+    motes.pts,
     buildTerrain(),
     buildGrass(uTime),
     buildFlowers(),
@@ -1035,7 +1117,7 @@ export function createWorld(scene: THREE.Scene): WorldSystem {
   const outposts = buildOutposts(scene);
   const tailorPad = buildTailorPad(scene);
 
-  const sun = new THREE.DirectionalLight(0xfff0cf, 2.3);
+  const sun = new THREE.DirectionalLight(targetStage.palette.sunColor, targetStage.palette.sunIntensity);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
   const sc = sun.shadow.camera;
@@ -1046,12 +1128,54 @@ export function createWorld(scene: THREE.Scene): WorldSystem {
   sun.shadow.bias = -0.0006;
   sun.shadow.normalBias = 0.04;
 
-  const hemi = new THREE.HemisphereLight(0xdff3ff, 0x8fbf6a, 1.6);
+  const hemi = new THREE.HemisphereLight(
+    targetStage.palette.hemiSky,
+    targetStage.palette.hemiGround,
+    targetStage.palette.hemiIntensity,
+  );
   scene.add(sun, sun.target, hemi);
 
-  const clear = new THREE.Color(0xcfeeff);
-  const grey = new THREE.Color(0x7f93a8);
+  const grey = new THREE.Color(0x6e8299);
+  const mixBg = new THREE.Color();
   let wet = 0;
+  let skyBlend = 0;
+
+  function applyPaletteNow() {
+    sky.applyColors(curSkyTop, curSkyMid, curSkyLow);
+    sun.color.copy(curSun);
+    hemi.color.copy(curHemiSky);
+    hemi.groundColor.copy(curHemiGround);
+    motes.mat.color.copy(curMote);
+  }
+
+  function setStage(stageId: number, instant = false) {
+    targetStage = getStageDef(stageId);
+    const p = targetStage.palette;
+    tgtBg.setHex(p.bg);
+    tgtSkyTop.setHex(p.skyTop);
+    tgtSkyMid.setHex(p.skyMid);
+    tgtSkyLow.setHex(p.skyLow);
+    tgtSun.setHex(p.sunColor);
+    tgtHemiSky.setHex(p.hemiSky);
+    tgtHemiGround.setHex(p.hemiGround);
+    tgtMote.setHex(p.moteColor);
+
+    if (instant) {
+      curBg.copy(tgtBg);
+      curSkyTop.copy(tgtSkyTop);
+      curSkyMid.copy(tgtSkyMid);
+      curSkyLow.copy(tgtSkyLow);
+      curSun.copy(tgtSun);
+      curHemiSky.copy(tgtHemiSky);
+      curHemiGround.copy(tgtHemiGround);
+      curMote.copy(tgtMote);
+      motes.mat.opacity = p.moteOpacity;
+      applyPaletteNow();
+      skyBlend = 0;
+    } else {
+      skyBlend = 2.4;
+    }
+  }
 
   return {
     hill: anthill.hill,
@@ -1062,20 +1186,50 @@ export function createWorld(scene: THREE.Scene): WorldSystem {
     setColonyVisual: anthill.setColonyVisual,
     setDecor: anthill.setDecor,
     setOutposts: outposts.setOutposts,
+    setStage,
     setShadows(enabled: boolean) {
       sun.castShadow = enabled;
     },
     weather(raining: boolean, dt: number) {
       wet += ((raining ? 1 : 0) - wet) * Math.min(1, dt * 1.5);
-      (scene.background as THREE.Color).copy(clear).lerp(grey, wet);
-      if (scene.fog) scene.fog.color.copy(scene.background as THREE.Color);
-      sky.visible = wet < 0.5;
-      sun.intensity = 2.3 - 1.4 * wet;
-      hemi.intensity = 1.6 - 0.4 * wet;
+      mixBg.copy(curBg).lerp(grey, wet * 0.78);
+      (scene.background as THREE.Color).copy(mixBg);
+      if (scene.fog) scene.fog.color.copy(mixBg);
+      sky.mesh.visible = wet < 0.75;
+      const p = targetStage.palette;
+      sun.intensity = THREE.MathUtils.lerp(
+        sun.intensity,
+        p.sunIntensity * (1 - 0.55 * wet),
+        Math.min(1, dt * 2.5),
+      );
+      hemi.intensity = THREE.MathUtils.lerp(
+        hemi.intensity,
+        p.hemiIntensity * (1 - 0.25 * wet),
+        Math.min(1, dt * 2.5),
+      );
     },
     update(t: number, focus: THREE.Vector3, camPos: THREE.Vector3, dt: number) {
       uTime.value = t;
-      sky.position.copy(focus);
+      if (skyBlend > 0) {
+        skyBlend = Math.max(0, skyBlend - dt);
+        const k = 1 - Math.exp(-2.6 * dt);
+        curBg.lerp(tgtBg, k);
+        curSkyTop.lerp(tgtSkyTop, k);
+        curSkyMid.lerp(tgtSkyMid, k);
+        curSkyLow.lerp(tgtSkyLow, k);
+        curSun.lerp(tgtSun, k);
+        curHemiSky.lerp(tgtHemiSky, k);
+        curHemiGround.lerp(tgtHemiGround, k);
+        curMote.lerp(tgtMote, k);
+        motes.mat.opacity = THREE.MathUtils.lerp(
+          motes.mat.opacity,
+          targetStage.palette.moteOpacity,
+          k,
+        );
+        applyPaletteNow();
+      }
+      sky.mesh.position.copy(focus);
+      motes.update(t, focus);
       trees.fade(camPos, focus, dt);
       anthill.animate(t);
       outposts.animate(t);
